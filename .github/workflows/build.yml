@@ -9,48 +9,104 @@ permissions:
   contents: read
 
 jobs:
-  export:
+  build:
     runs-on: ubuntu-latest
+
     container:
       image: barichello/godot-ci:4.3
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Check archive parts
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f THE_LAST_VERDICT_SOURCE_FOR_GITHUB.zip.part01
+          test -f THE_LAST_VERDICT_SOURCE_FOR_GITHUB.zip.part02
 
       - name: Reassemble project
         shell: bash
         run: |
           set -euo pipefail
-          cat THE_LAST_VERDICT_SOURCE_FOR_GITHUB.zip.part01 THE_LAST_VERDICT_SOURCE_FOR_GITHUB.zip.part02 > project.zip
+
+          cat THE_LAST_VERDICT_SOURCE_FOR_GITHUB.zip.part01 \
+              THE_LAST_VERDICT_SOURCE_FOR_GITHUB.zip.part02 > project.zip
+
           unzip -tq project.zip
+          mkdir source
           unzip -q project.zip -d source
-          test -f source/THE_LAST_VERDICT_GODOT/project.godot
+
+          PROJECT_FILE=$(find source -name project.godot -print -quit)
+
+          if [ -z "$PROJECT_FILE" ]; then
+            echo "ERROR: project.godot not found"
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$PROJECT_FILE")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Project found: $PROJECT_DIR"
+
+      - name: Check Godot
+        shell: bash
+        run: |
+          set -euo pipefail
+          godot --version
 
       - name: Import resources
+        shell: bash
         run: |
-          godot --headless --editor --path source/THE_LAST_VERDICT_GODOT --quit
+          set -o pipefail
 
-      - name: Export Windows
+          godot --headless --editor \
+            --path "$PROJECT_DIR" \
+            --quit 2>&1 | tee godot-import.log || {
+              echo "Import failed. Checking main.gd:"
+              nl -ba "$PROJECT_DIR/scripts/main.gd" \
+                | sed -n '1035,1065p' || true
+              exit 1
+            }
+
+      - name: Export Android APK
+        shell: bash
         run: |
-          cd source/THE_LAST_VERDICT_GODOT
-          mkdir -p build
-          godot --headless --path . --export-release "Windows Desktop" build/THE_LAST_VERDICT.exe
-          test -s build/THE_LAST_VERDICT.exe
+          set -euo pipefail
 
-      - name: Export Android
+          mkdir -p "$PROJECT_DIR/build"
+
+          godot --headless \
+            --path "$PROJECT_DIR" \
+            --export-debug "Android" \
+            "$PROJECT_DIR/build/THE_LAST_VERDICT.apk" \
+            2>&1 | tee android-export.log
+
+          test -s "$PROJECT_DIR/build/THE_LAST_VERDICT.apk"
+
+      - name: Export Windows EXE
+        shell: bash
         run: |
-          cd source/THE_LAST_VERDICT_GODOT
-          mkdir -p build
-          godot --headless --path . --export-debug "Android" build/THE_LAST_VERDICT.apk
-          test -s build/THE_LAST_VERDICT.apk
+          set -euo pipefail
 
-      - name: Upload builds
+          godot --headless \
+            --path "$PROJECT_DIR" \
+            --export-release "Windows Desktop" \
+            "$PROJECT_DIR/build/THE_LAST_VERDICT.exe" \
+            2>&1 | tee windows-export.log
+
+          test -s "$PROJECT_DIR/build/THE_LAST_VERDICT.exe"
+
+      - name: Upload builds and logs
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: THE-LAST-VERDICT-builds
+          name: THE-LAST-VERDICT-builds-and-logs
           path: |
-            source/THE_LAST_VERDICT_GODOT/build/THE_LAST_VERDICT.apk
-            source/THE_LAST_VERDICT_GODOT/build/THE_LAST_VERDICT.exe
-          if-no-files-found: error
+            source/**/build/*
+            godot-import.log
+            android-export.log
+            windows-export.log
+          if-no-files-found: warn
           retention-days: 14
