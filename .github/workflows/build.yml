@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout
@@ -19,7 +19,21 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y unzip wget zip openjdk-17-jdk python3-pil
+          sudo apt-get install -y unzip zip wget openjdk-17-jdk python3-pil
+
+      - name: Install Godot 4.3 and export templates
+        run: |
+          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip
+          unzip -q Godot_v4.3-stable_linux.x86_64.zip
+          sudo install Godot_v4.3-stable_linux.x86_64 /usr/local/bin/godot
+
+          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz
+          mkdir -p templates
+          unzip -q Godot_v4.3-stable_export_templates.tpz -d templates
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.3.stable"
+          cp -a templates/templates/. "$HOME/.local/share/godot/export_templates/4.3.stable/"
+
+          godot --version
 
       - name: Install Android SDK
         run: |
@@ -36,31 +50,14 @@ jobs:
           yes | "$HOME/android-sdk/cmdline-tools/latest/bin/sdkmanager" --licenses || true
           "$HOME/android-sdk/cmdline-tools/latest/bin/sdkmanager" \
             "platform-tools" \
-            "platforms;android-33" \
-            "build-tools;33.0.2"
+            "platforms;android-34" \
+            "build-tools;34.0.0"
 
-      - name: Install Godot 4.3
-        run: |
-          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip -O godot.zip
-          unzip -q godot.zip
-          sudo mv Godot_v4.3-stable_linux.x86_64 /usr/local/bin/godot
-          sudo chmod +x /usr/local/bin/godot
-
-          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz -O templates.tpz
-          mkdir templates
-          unzip -q templates.tpz -d templates
-          mkdir -p "$HOME/.local/share/godot/export_templates/4.3.stable"
-          cp -a templates/templates/. "$HOME/.local/share/godot/export_templates/4.3.stable/"
-
-          godot --version
-
-      - name: Reassemble project
+      - name: Reassemble source
         run: |
           set -euo pipefail
-
           cat THE_LAST_VERDICT_SOURCE_FOR_GITHUB.zip.part01 \
               THE_LAST_VERDICT_SOURCE_FOR_GITHUB.zip.part02 > project.zip
-
           unzip -tq project.zip
           mkdir source
           unzip -q project.zip -d source
@@ -68,44 +65,26 @@ jobs:
           PROJECT_FILE=$(find source -name project.godot -print -quit)
           test -n "$PROJECT_FILE"
           PROJECT_DIR=$(dirname "$PROJECT_FILE")
-
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Repair project files
+      - name: Repair JPEG files
         run: |
           python3 - <<'PY'
           import os
-          import re
           from PIL import Image
 
           project = os.environ["PROJECT_DIR"]
-
           for root, dirs, files in os.walk(project):
               for name in files:
                   if name.lower().endswith((".jpg", ".jpeg")):
                       path = os.path.join(root, name)
                       try:
-                          with Image.open(path) as img:
-                              img.convert("RGB").save(path, "JPEG", quality=95)
+                          with Image.open(path) as im:
+                              im.load()
+                              im.convert("RGB").save(path, "JPEG", quality=95)
                       except Exception as e:
-                          print(f"Image warning: {path}: {e}")
-
-          for root, dirs, files in os.walk(project):
-              for name in files:
-                  if name.endswith(".gd"):
-                      path = os.path.join(root, name)
-                      with open(path, encoding="utf-8") as f:
-                          code = f.read()
-
-                      code = re.sub(
-                          r"^(\s*var\s+enough)\s*:= ",
-                          r"\1: bool = ",
-                          code,
-                          flags=re.MULTILINE
-                      )
-
-                      with open(path, "w", encoding="utf-8") as f:
-                          f.write(code)
+                          print(f"IMAGE ERROR: {path}: {e}")
+                          raise
           PY
 
       - name: Create Android keystore
@@ -120,10 +99,9 @@ jobs:
             -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
 
-      - name: Configure Godot
+      - name: Configure Android SDK
         run: |
           mkdir -p "$HOME/.config/godot"
-
           cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
           [gd_resource type="EditorSettings" format=3]
 
@@ -145,28 +123,27 @@ jobs:
             --install-android-build-template --quit
 
       - name: Export Android APK
-        continue-on-error: true
         run: |
           mkdir -p "$PROJECT_DIR/build"
           godot --headless --path "$PROJECT_DIR" \
             --export-debug "Android" \
             "$PROJECT_DIR/build/THE_LAST_VERDICT.apk"
+          test -s "$PROJECT_DIR/build/THE_LAST_VERDICT.apk"
 
       - name: Export Windows EXE
-        if: always()
-        continue-on-error: true
         run: |
           mkdir -p "$PROJECT_DIR/build"
           godot --headless --path "$PROJECT_DIR" \
             --export-release "Windows Desktop" \
             "$PROJECT_DIR/build/THE_LAST_VERDICT.exe"
+          test -s "$PROJECT_DIR/build/THE_LAST_VERDICT.exe"
 
-      - name: Upload builds and logs
-        if: always()
+      - name: Upload APK and EXE
         uses: actions/upload-artifact@v4
         with:
-          name: THE-LAST-VERDICT-builds
+          name: THE-LAST-VERDICT
           path: |
-            source/**/build/*
-          if-no-files-found: warn
+            source/**/build/THE_LAST_VERDICT.apk
+            source/**/build/THE_LAST_VERDICT.exe
+          if-no-files-found: error
           retention-days: 14
