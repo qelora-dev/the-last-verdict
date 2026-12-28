@@ -12,22 +12,50 @@ jobs:
   build:
     runs-on: ubuntu-latest
 
-    container:
-      image: barichello/godot-ci:4.3
-
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Check archive parts
-        shell: bash
+      - name: Install system dependencies
         run: |
-          set -euo pipefail
-          test -f THE_LAST_VERDICT_SOURCE_FOR_GITHUB.zip.part01
-          test -f THE_LAST_VERDICT_SOURCE_FOR_GITHUB.zip.part02
+          sudo apt-get update
+          sudo apt-get install -y unzip wget zip openjdk-17-jdk
+
+      - name: Install Android SDK
+        run: |
+          mkdir -p "$HOME/android-sdk/cmdline-tools"
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O tools.zip
+          unzip -q tools.zip -d "$HOME/android-sdk/cmdline-tools"
+          mv "$HOME/android-sdk/cmdline-tools/cmdline-tools" "$HOME/android-sdk/cmdline-tools/latest"
+
+          echo "ANDROID_HOME=$HOME/android-sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$HOME/android-sdk" >> "$GITHUB_ENV"
+          echo "$HOME/android-sdk/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$HOME/android-sdk/platform-tools" >> "$GITHUB_PATH"
+
+          yes | "$HOME/android-sdk/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          "$HOME/android-sdk/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" \
+            "platforms;android-33" \
+            "build-tools;33.0.2"
+
+      - name: Install Godot 4.3 and export templates
+        run: |
+          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip -O godot.zip
+          unzip -q godot.zip
+          sudo mv Godot_v4.3-stable_linux.x86_64 /usr/local/bin/godot
+          sudo chmod +x /usr/local/bin/godot
+
+          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz -O templates.tpz
+          mkdir templates
+          unzip -q templates.tpz -d templates
+
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.3.stable"
+          cp -a templates/templates/. "$HOME/.local/share/godot/export_templates/4.3.stable/"
+
+          godot --version
 
       - name: Reassemble project
-        shell: bash
         run: |
           set -euo pipefail
 
@@ -39,74 +67,63 @@ jobs:
           unzip -q project.zip -d source
 
           PROJECT_FILE=$(find source -name project.godot -print -quit)
-
-          if [ -z "$PROJECT_FILE" ]; then
-            echo "ERROR: project.godot not found"
-            exit 1
-          fi
+          test -n "$PROJECT_FILE"
 
           PROJECT_DIR=$(dirname "$PROJECT_FILE")
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "Project found: $PROJECT_DIR"
-
-      - name: Check Godot
-        shell: bash
+      - name: Create Android debug keystore
         run: |
-          set -euo pipefail
-          godot --version
+          keytool -genkeypair -v \
+            -keystore "$HOME/debug.keystore" \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
 
-      - name: Import resources
-        shell: bash
+      - name: Configure Godot Android paths
         run: |
-          set -o pipefail
+          mkdir -p "$HOME/.config/godot"
 
-          godot --headless --editor \
-            --path "$PROJECT_DIR" \
-            --quit 2>&1 | tee godot-import.log || {
-              echo "Import failed. Checking main.gd:"
-              nl -ba "$PROJECT_DIR/scripts/main.gd" \
-                | sed -n '1035,1065p' || true
-              exit 1
-            }
+          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/debug_keystore = "$HOME/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+
+      - name: Import project resources
+        run: |
+          godot --headless --editor --path "$PROJECT_DIR" --quit
 
       - name: Export Android APK
-        shell: bash
         run: |
-          set -euo pipefail
-
           mkdir -p "$PROJECT_DIR/build"
-
-          godot --headless \
-            --path "$PROJECT_DIR" \
+          godot --headless --path "$PROJECT_DIR" \
             --export-debug "Android" \
-            "$PROJECT_DIR/build/THE_LAST_VERDICT.apk" \
-            2>&1 | tee android-export.log
-
+            "$PROJECT_DIR/build/THE_LAST_VERDICT.apk"
           test -s "$PROJECT_DIR/build/THE_LAST_VERDICT.apk"
 
       - name: Export Windows EXE
-        shell: bash
         run: |
-          set -euo pipefail
-
-          godot --headless \
-            --path "$PROJECT_DIR" \
+          godot --headless --path "$PROJECT_DIR" \
             --export-release "Windows Desktop" \
-            "$PROJECT_DIR/build/THE_LAST_VERDICT.exe" \
-            2>&1 | tee windows-export.log
-
+            "$PROJECT_DIR/build/THE_LAST_VERDICT.exe"
           test -s "$PROJECT_DIR/build/THE_LAST_VERDICT.exe"
 
       - name: Upload builds and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: THE-LAST-VERDICT-builds-and-logs
+          name: THE-LAST-VERDICT-builds
           path: |
             source/**/build/*
-            godot-import.log
-            android-export.log
-            windows-export.log
           if-no-files-found: warn
           retention-days: 14
