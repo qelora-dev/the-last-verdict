@@ -19,21 +19,13 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y unzip zip wget openjdk-17-jdk python3-pil
+          sudo apt-get install -y unzip wget zip python3-pil openjdk-17-jdk
 
-      - name: Install Godot 4.3 and export templates
-        run: |
-          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip
-          unzip -q Godot_v4.3-stable_linux.x86_64.zip
-          sudo install Godot_v4.3-stable_linux.x86_64 /usr/local/bin/godot
-
-          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz
-          mkdir -p templates
-          unzip -q Godot_v4.3-stable_export_templates.tpz -d templates
-          mkdir -p "$HOME/.local/share/godot/export_templates/4.3.stable"
-          cp -a templates/templates/. "$HOME/.local/share/godot/export_templates/4.3.stable/"
-
-          godot --version
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
       - name: Install Android SDK
         run: |
@@ -50,8 +42,26 @@ jobs:
           yes | "$HOME/android-sdk/cmdline-tools/latest/bin/sdkmanager" --licenses || true
           "$HOME/android-sdk/cmdline-tools/latest/bin/sdkmanager" \
             "platform-tools" \
-            "platforms;android-34" \
-            "build-tools;34.0.0"
+            "platforms;android-33" \
+            "build-tools;33.0.2"
+
+      - name: Install Godot and export templates
+        run: |
+          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip -O godot.zip
+          unzip -q godot.zip -d godot
+          sudo install -m 755 godot/Godot_v4.3-stable_linux.x86_64 /usr/local/bin/godot
+
+          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz -O templates.tpz
+          mkdir templates
+          unzip -q templates.tpz -d templates
+
+          TEMPLATE="$HOME/.local/share/godot/export_templates/4.3.stable"
+          mkdir -p "$TEMPLATE"
+          cp -a templates/templates/. "$TEMPLATE/"
+
+          test -f "$TEMPLATE/android_source.zip"
+          test -f "$TEMPLATE/windows_release_x86_64.exe"
+          godot --version
 
       - name: Reassemble source
         run: |
@@ -62,32 +72,43 @@ jobs:
           mkdir source
           unzip -q project.zip -d source
 
-          PROJECT_FILE=$(find source -name project.godot -print -quit)
+          PROJECT_FILE="$(find source -name project.godot -print -quit)"
           test -n "$PROJECT_FILE"
-          PROJECT_DIR=$(dirname "$PROJECT_FILE")
+          PROJECT_DIR="$(dirname "$PROJECT_FILE")"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Repair JPEG files
+      - name: Repair images and script types
         run: |
           python3 - <<'PY'
-          import os
+          import os, re
           from PIL import Image
 
           project = os.environ["PROJECT_DIR"]
-          for root, dirs, files in os.walk(project):
+
+          for root, _, files in os.walk(project):
               for name in files:
                   if name.lower().endswith((".jpg", ".jpeg")):
                       path = os.path.join(root, name)
-                      try:
-                          with Image.open(path) as im:
-                              im.load()
-                              im.convert("RGB").save(path, "JPEG", quality=95)
-                      except Exception as e:
-                          print(f"IMAGE ERROR: {path}: {e}")
-                          raise
+                      with Image.open(path) as im:
+                          im.convert("RGB").save(path, "JPEG", quality=95)
+
+          for root, _, files in os.walk(project):
+              for name in files:
+                  if name.endswith(".gd"):
+                      path = os.path.join(root, name)
+                      with open(path, encoding="utf-8") as f:
+                          code = f.read()
+                      code = re.sub(
+                          r"^([ \t]*var[ \t]+enough)[ \t]*:=",
+                          r"\1: bool =",
+                          code,
+                          flags=re.MULTILINE
+                      )
+                      with open(path, "w", encoding="utf-8") as f:
+                          f.write(code)
           PY
 
-      - name: Create Android keystore
+      - name: Configure Android signing
         run: |
           keytool -genkeypair -v \
             -keystore "$HOME/debug.keystore" \
@@ -99,8 +120,6 @@ jobs:
             -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
 
-      - name: Configure Android SDK
-        run: |
           mkdir -p "$HOME/.config/godot"
           cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
           [gd_resource type="EditorSettings" format=3]
@@ -113,37 +132,54 @@ jobs:
           export/android/debug_keystore_pass = "android"
           EOF
 
-      - name: Import project
-        run: |
-          godot --headless --editor --path "$PROJECT_DIR" --quit
-
       - name: Install Android build template
         run: |
-          godot --headless --editor --path "$PROJECT_DIR" \
-            --install-android-build-template --quit
+          mkdir -p "$PROJECT_DIR/android/build"
+          unzip -q "$HOME/.local/share/godot/export_templates/4.3.stable/android_source.zip" \
+            -d "$PROJECT_DIR/android/build"
+          echo "4.3.stable" > "$PROJECT_DIR/android/.build_version"
+          test -f "$PROJECT_DIR/android/build/build.gradle"
+
+      - name: Import and validate project
+        run: |
+          set -o pipefail
+          godot --headless --editor --path "$PROJECT_DIR" --quit 2>&1 | tee import.log
+          ! grep -E "SCRIPT ERROR:|ERROR: Failed to load script|ERROR: Error loading image|ERROR: Error importing" import.log
 
       - name: Export Android APK
+        continue-on-error: true
         run: |
-          mkdir -p "$PROJECT_DIR/build"
+          mkdir -p build
           godot --headless --path "$PROJECT_DIR" \
             --export-debug "Android" \
-            "$PROJECT_DIR/build/THE_LAST_VERDICT.apk"
-          test -s "$PROJECT_DIR/build/THE_LAST_VERDICT.apk"
+            "$GITHUB_WORKSPACE/build/THE_LAST_VERDICT.apk" 2>&1 | tee android.log
+          test -s build/THE_LAST_VERDICT.apk
 
       - name: Export Windows EXE
+        if: always()
+        continue-on-error: true
         run: |
-          mkdir -p "$PROJECT_DIR/build"
+          mkdir -p build
           godot --headless --path "$PROJECT_DIR" \
             --export-release "Windows Desktop" \
-            "$PROJECT_DIR/build/THE_LAST_VERDICT.exe"
-          test -s "$PROJECT_DIR/build/THE_LAST_VERDICT.exe"
+            "$GITHUB_WORKSPACE/build/THE_LAST_VERDICT.exe" 2>&1 | tee windows.log
+          test -s build/THE_LAST_VERDICT.exe
 
-      - name: Upload APK and EXE
+      - name: Verify builds
+        if: always()
+        run: |
+          test -s build/THE_LAST_VERDICT.apk
+          test -s build/THE_LAST_VERDICT.exe
+          unzip -tq build/THE_LAST_VERDICT.apk
+          file build/THE_LAST_VERDICT.exe
+
+      - name: Upload builds and logs
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: THE-LAST-VERDICT
+          name: THE-LAST-VERDICT-builds
           path: |
-            source/**/build/THE_LAST_VERDICT.apk
-            source/**/build/THE_LAST_VERDICT.exe
-          if-no-files-found: error
+            build/*
+            *.log
+          if-no-files-found: warn
           retention-days: 14
