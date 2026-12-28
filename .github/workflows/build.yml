@@ -1,0 +1,56 @@
+name: Build THE LAST VERDICT
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    container:
+      image: barichello/godot-ci:4.3
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Reassemble project
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat THE_LAST_VERDICT_SOURCE_FOR_GITHUB.zip.part01 THE_LAST_VERDICT_SOURCE_FOR_GITHUB.zip.part02 > project.zip
+          unzip -tq project.zip
+          unzip -q project.zip -d source
+          test -f source/THE_LAST_VERDICT_GODOT/project.godot
+
+      - name: Import resources
+        run: |
+          godot --headless --editor --path source/THE_LAST_VERDICT_GODOT --quit
+
+      - name: Export Windows
+        run: |
+          cd source/THE_LAST_VERDICT_GODOT
+          mkdir -p build
+          godot --headless --path . --export-release "Windows Desktop" build/THE_LAST_VERDICT.exe
+          test -s build/THE_LAST_VERDICT.exe
+
+      - name: Export Android
+        run: |
+          cd source/THE_LAST_VERDICT_GODOT
+          mkdir -p build
+          godot --headless --path . --export-debug "Android" build/THE_LAST_VERDICT.apk
+          test -s build/THE_LAST_VERDICT.apk
+
+      - name: Upload builds
+        uses: actions/upload-artifact@v4
+        with:
+          name: THE-LAST-VERDICT-builds
+          path: |
+            source/THE_LAST_VERDICT_GODOT/build/THE_LAST_VERDICT.apk
+            source/THE_LAST_VERDICT_GODOT/build/THE_LAST_VERDICT.exe
+          if-no-files-found: error
+          retention-days: 14
